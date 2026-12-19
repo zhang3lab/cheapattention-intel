@@ -1,8 +1,12 @@
-// Release generator: Xe-HPG, 64 queries x 32 keys, bf16 D=128, 128 threads x 16 SGs.
+// Release generator: Xe-HPG, 64 queries x 32 keys, bf16, 128 threads x 16 SGs.
 //
-// This is the production generator only. The D64 (VAE) and int8 QK variants of the
-// research tree are intentionally absent; the emitted kernels keep the 9-argument
-// split-attention ABI. Build against release/third_party/ngen (oneDNN v3.15-rc).
+// Emits two configurations with the same 9-argument split-attention ABI:
+//   * D=128 (default)
+//   * D=64 (--d64): heads are zero-padded into the D128 planes; the kernel simply skips
+//     the zero upper half. This is the padded-D128 D64 mode, not a native D64 layout.
+//     A native D64 kernel is tracked in release/TODO.md.
+// The int8 QK experiments are not part of this release.
+// Build against release/third_party/ngen (oneDNN v3.15-rc).
 #define NGEN_SAFE
 #define NGEN_NO_OP_NAMES
 #include "ngen_elf.hpp"
@@ -71,8 +75,12 @@ class Fused : public ELFCodeGenerator<HW::XeHPG> {
     int stateWidth;
     NextK nextK;
     int prefix;
-    // D=128: all eight k16 query blocks and all four 32-d output chunks are live.
-    static constexpr int kSteps = 8;
+    // D64 = bf16 heads of 64 dims zero-padded into the D128 planes. The low 64 dims are
+    // the first four k16 blocks and the first two 32-d output chunks, so the kernel can
+    // skip the all-zero upper half while keeping the D128 ABI, plane formats, SG role map,
+    // register/SLM plans and state/ml/den strides. This is not a native D64 layout.
+    bool d64=false;
+    int kSteps() const { return d64 ? 4 : 8; }
     bool usesLowWindow() const { return qmode==QMode::copy8 || qmode==QMode::copy16; }
     bool earlyAddress() const {
         return vmode==VMode::front || vmode==VMode::striped;
@@ -125,12 +133,15 @@ class Fused : public ELFCodeGenerator<HW::XeHPG> {
             // A dwordx8 message needs eight consecutive GRFs, so the four payloads are
             // r96, r104, r112 and r120 (all dead before the loop; r120 is only re-armed
             // with the local ID at the end of init()).
-            for(unsigned off=0;off<16384;off+=4096) {
+            // D64: only the low 8 KiB of the panel (k16 0..3 = d 0..63) is real; the
+            // upper half is zero padding and is neither loaded nor staged.
+            const unsigned qBytes=d64 ? 8192u : 16384u;
+            for(unsigned off=0;off<qBytes;off+=4096) {
                 add(8,r2.ud(),r1.ud(),off);
                 add(8,r2.ud(),r2.ud(),r4.ud(0));
                 load(8,GRF(96+8*(off/4096)),spec,surface("q"),r2);
             }
-            for(unsigned off=0;off<16384;off+=4096) {
+            for(unsigned off=0;off<qBytes;off+=4096) {
                 add(8,r2.ud(),r1.ud(),off);
                 store(8,word(8),shared,r2,GRF(96+8*(off/4096)));
             }
@@ -222,8 +233,8 @@ class Fused : public ELFCodeGenerator<HW::XeHPG> {
             mov(width,GRF(96+8*slot+j).ud(),GRF(184+8*k+j).ud());
     }
     void primeQ() {
-        // One panel block per 16-d k-group (D=128 has all eight).
-        for(int k=0;k<kSteps;k++) panel(r1,k,0,0,184+8*k);
+        // One panel block per 16-d k-group; D64 only needs the four real ones.
+        for(int k=0;k<kSteps();k++) panel(r1,k,0,0,184+8*k);
     }
     void openMacro() {
         // The 12 dummy DPASWs per tile are removed; the arithmetic is unchanged.
@@ -300,13 +311,34 @@ class Fused : public ELFCodeGenerator<HW::XeHPG> {
         // K2 and K3 retire before the V2 and V3 writes at k=4 and k=6.
         const int sharedKV[]={112,104,168,176,144,248,128,136};
         const int *dests=nextK!=NextK::original ? mappedSlots : (probe==Probe::sharedSlots ? sharedKV : regular);
-        const int depth=kDepth;
+        // D64: only the low half of each K part is real, so QK runs 4 of the 8 k-steps
+        // (k16 block = 16 d). The K slot rotation is unchanged: 3 payloads are prefetched
+        // by loadPrefix(), the 4th (168) is refilled here and dies at the end of step 3.
+        // The V payloads used to ride the QK loop at k = 0,2,4,6; with only 4 steps,
+        // V2/V3 (168/176) would clobber K3 (168), so V0/V1 are issued up front and
+        // V2/V3 right after the last K step has consumed it.
+        int depth=d64 ? 4 : kDepth;
         for(int k=steady ? prefix : 0;k<depth;k++)halves(false,k,0,dests[k]);
-        for(int k=0;k<kSteps;k++) {
-            if(steady && vmode==VMode::striped && k%2==0) readV(k/2);
+        // D64: only SGs 0..7 own the low 64 d; the other 8 would read the zero half.
+        if(steady && d64 && vmode==VMode::striped) {
+            Label skipV0;
+            cmp(1|ge|f0[0],null.ud(),r5.ud(0),8u);
+            jmpi(1|f0[0],skipV0);
+            readV(0); readV(1);
+            mark(skipV0);
+        }
+        for(int k=0;k<kSteps();k++) {
+            if(steady && !d64 && vmode==VMode::striped && k%2==0) readV(k/2);
             int slot=dests[k%depth];
             getQ(k,0);macro(80,88,0,slot,qSource(k,0),k==0 && qkInit==QKInit::null0);
-            if(k+depth<kSteps)halves(false,k+depth,0,slot);
+            if(k+depth<kSteps())halves(false,k+depth,0,slot);
+        }
+        if(steady && d64 && vmode==VMode::striped) {
+            Label skipV1;
+            cmp(1|ge|f0[0],null.ud(),r5.ud(0),8u);
+            jmpi(1|f0[0],skipV1);
+            readV(2); readV(3);
+            mark(skipV1);
         }
     }
     static constexpr float scoreScale=0.12751743f;
@@ -627,6 +659,18 @@ class Fused : public ELFCodeGenerator<HW::XeHPG> {
         updatePanel(k,1);
     }
     void pvBlock(int k,bool steady=false) {
+        // D64: the SG's O accumulator covers 32 d, and only the SGs whose d-chunk is
+        // below 64 (sg/4 < 2, i.e. sg 0..7) produce non-zero output. The other 8 SGs
+        // would multiply the all-zero upper half of V, so they skip the whole PV body.
+        // There is no barrier inside pvBody, so a per-SG branch is safe.
+        if(d64) {
+            Label skip;
+            cmp(1|ge|f0[0],null.ud(),r5.ud(0),8u);
+            jmpi(1|f0[0],skip);
+            pvBody(k,steady);
+            mark(skip);
+            return;
+        }
         pvBody(k,steady);
     }
     void pvBody(int k,bool steady) {
@@ -806,7 +850,7 @@ public:
         add(8,r2.ud(),r2.ud(),32u);store(8,word,surface("out"),r2,r105);
         epilogue();
     }
-    Fused(Probe p,VMode mode,QMode q,int depth,Segment part,int width,NextK schedule,int ahead,const Alu& opts,const Handoff& hand, PIssue issue,FirstP first,ThirdP third,OScale scale,RoundP modeP,QKInit initMode,bool sum16,MaxTree tree,ScorePlace place,PVGrouping pvGrouping,PanelTiming timing,SecondScale second,LowPack low,HighPack high,Addr km,Addr vm,CacheSettingsLSC cache,CacheSettingsLSC kHint,CacheSettingsLSC vHint):ELFCodeGenerator(Product{genericProductFamily(HW::XeHPG),0,PlatformType::Unknown}),rounding(modeP),kAddr(km),vAddr(vm),kCache(kHint),vCache(vHint),checkpointCache(cache),lowPack(low),highPack(high),secondScale(second),panelTiming(timing),grouping(pvGrouping),maxTree(tree),scorePlace(place),qkInit(initMode),packedSum(sum16),alu(opts),os(scale),handoff(hand),pIssue(issue),firstP(first),thirdP(third),probe(p),vmode(mode),qmode(q),kDepth(depth),segment(part),stateWidth(width),nextK(schedule),prefix(ahead) {
+    Fused(Probe p,VMode mode,QMode q,int depth,Segment part,int width,NextK schedule,int ahead,const Alu& opts,const Handoff& hand, PIssue issue,FirstP first,ThirdP third,OScale scale,RoundP modeP,QKInit initMode,bool sum16,MaxTree tree,ScorePlace place,PVGrouping pvGrouping,PanelTiming timing,SecondScale second,LowPack low,HighPack high,Addr km,Addr vm,CacheSettingsLSC cache,CacheSettingsLSC kHint,CacheSettingsLSC vHint,bool dh64=false):ELFCodeGenerator(Product{genericProductFamily(HW::XeHPG),0,PlatformType::Unknown}),rounding(modeP),kAddr(km),vAddr(vm),kCache(kHint),vCache(vHint),checkpointCache(cache),lowPack(low),highPack(high),secondScale(second),panelTiming(timing),grouping(pvGrouping),maxTree(tree),scorePlace(place),qkInit(initMode),packedSum(sum16),alu(opts),os(scale),handoff(hand),pIssue(issue),firstP(first),thirdP(third),probe(p),vmode(mode),qmode(q),kDepth(depth),segment(part),stateWidth(width),nextK(schedule),prefix(ahead),d64(dh64) {
         if((km!=Addr::legacy || vm!=Addr::legacy) &&
                 (mode!=VMode::striped || schedule!=NextK::beforePV || ahead!=3 || vm==Addr::carry))
             throw std::runtime_error("KV address variants require the striped V and three-load K prefix");
@@ -879,14 +923,26 @@ public:
     }
 };
 int main(int argc,char** argv) {
-    if(argc>2) {
-        std::fprintf(stderr,"usage: %s [out-dir]\n",argv[0]);
-        return 1;
+    fs::path out="out";
+    bool d64=false;
+    bool haveOut=false;
+    for(int i=1;i<argc;i++) {
+        std::string a=argv[i];
+        if(a=="--d64") d64=true;
+        else if(a=="--help" || a=="-h") {
+            std::fprintf(stderr,"usage: %s [out-dir] [--d64]\n",argv[0]);
+            return 0;
+        }
+        else if(!haveOut) { out=a; haveOut=true; }
+        else {
+            std::fprintf(stderr,"usage: %s [out-dir] [--d64]\n",argv[0]);
+            return 1;
+        }
     }
-    fs::path out=argc>1?argv[1]:"out";fs::create_directories(out);
-    // The release emits exactly one kernel configuration: bf16 D=128, fused K/V
-    // addressing, the wide per-workgroup Q copy, and the L1/L3-uncached segment variants.
-    // K/V addressing defaults are production values (fused beats legacy on real planes).
+    fs::create_directories(out);
+    // The release emits one production configuration per head dimension: bf16 D=128 by
+    // default, or the padded-D128 D=64 mode with --d64. Both use fused K/V addressing,
+    // the wide per-workgroup Q copy and the L1/L3-uncached segment variants.
     const Addr km=Addr::fused,vm=Addr::fused;
     const Alu wide={"all16",16,16,Prob::both16};
     const Handoff hand={"g8rw",4,4,4,false};
@@ -899,7 +955,7 @@ int main(int argc,char** argv) {
                   OScale{AlphaLoad::postP,OOrder::justInTime,false},RoundP::bfdirect,
                   QKInit::null0,false,MaxTree::fold16,ScorePlace::signal,PVGrouping::quad,
                   PanelTiming::spread,SecondScale{4},LowPack::original,HighPack::tail,
-                  km,vm,cache,CacheSettingsLSC::Default,CacheSettingsLSC::Default);
+                  km,vm,cache,CacheSettingsLSC::Default,CacheSettingsLSC::Default,d64);
         auto bytes=gen.getBinary();
         std::ofstream f(out/(name+".bin"),std::ios::binary);
         f.exceptions(std::ios::badbit|std::ios::failbit);

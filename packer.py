@@ -14,6 +14,9 @@ Layouts (all bf16 inputs, packed in pairs of adjacent keys/d-values into dwords)
 * V tile: ``[part 4][k16 2][4][2][4][16]`` (pack(V,4), axis 4/5 swapped)
 * Q panel: ``[k16 8][query-block 8][64 dwords]`` with the owner phase rotation
   ``(0xE4 >> 2*(qb%4)) & 3``
+
+The current D64 kernels (`xe_hpg/out_d64`) keep these D128 plane formats and expect the
+64-wide heads to be zero-padded to 128; ``pad_d64_to_d128`` is the input adapter.
 """
 from __future__ import annotations
 
@@ -74,6 +77,21 @@ def q_panels(qm: np.ndarray) -> np.ndarray:
             for j in range(4):
                 view[j ^ phase] = words[2 * j:2 * j + 2].T
     return result.ravel()
+
+
+# --------------------------------------------------------------------------------------
+# D64 padded-D128 input contract (shipped D64 mode)
+# --------------------------------------------------------------------------------------
+def pad_d64_to_d128(x: np.ndarray) -> np.ndarray:
+    """[head][64][seq] bf16-valued -> [head][128][seq], upper 64 d zero-padded.
+
+    The current D64 kernels are the D128 kernels with the zero upper half skipped, so
+    they consume the same D128 planes. A native D64 layout is a future TODO.
+    """
+    assert x.shape[1] == D // 2, x.shape
+    out = np.zeros((x.shape[0], D, x.shape[2]), dtype=np.float32)
+    out[:, :D // 2] = x
+    return out
 
 
 # --------------------------------------------------------------------------------------

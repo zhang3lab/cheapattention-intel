@@ -15,7 +15,12 @@ This script checks the two properties that reduce depends on, on one full-range 
   2. `state` (the raw fp32 numerator checkpoint) divided by `den` reproduces the `whole`
      bf16 output - the "combine(1 slot) == whole" gate.
 
+`--d64` runs the same checks on 64-wide heads zero-padded into the D128 planes, using
+`xe_hpg/out_d64` (the shipped padded-D128 D64 mode). The reference keeps the D128
+score scale, matching that kernel.
+
 Usage: python3 tools/den_check.py --seq 2048
+       python3 tools/den_check.py --d64 --seq 2048
 """
 from __future__ import annotations
 
@@ -83,12 +88,16 @@ def main() -> int:
     ap.add_argument('--seq', type=int, default=2048)
     ap.add_argument('--seed', type=int, default=20261128)
     ap.add_argument('--mode', choices=('int', 'normal'), default='int')
-    ap.add_argument('--bins', default=str(ROOT / 'xe_hpg' / 'out'))
+    ap.add_argument('--d64', action='store_true',
+                    help='zero-pad 64-wide heads into the D128 planes')
+    ap.add_argument('--bins', default=None)
     ap.add_argument('--launcher', default=str(ROOT / 'launcher'))
     # Optional extra check of one split slot's segment-local denominator.
     ap.add_argument('--partial-seg-tiles', type=int, default=0)
     ap.add_argument('--partial-first-tile', type=int, default=0)
     args = ap.parse_args()
+    if args.bins is None:
+        args.bins = str(ROOT / 'xe_hpg' / ('out_d64' if args.d64 else 'out'))
     args.out.mkdir(parents=True, exist_ok=True)
     blocks = args.seq // packer.BM
     assert args.seq % packer.BM == 0
@@ -98,7 +107,13 @@ def main() -> int:
         gen = lambda shape: rng.integers(-3, 4, shape, dtype=np.int16).astype(np.float32)
     else:
         gen = lambda shape: rng.standard_normal(shape, dtype=np.float32)
-    q_raw, k_raw, v_raw = gen((1, packer.D, args.seq)), gen((1, packer.D, args.seq)), gen((1, packer.D, args.seq))
+    if args.d64:
+        half = packer.D // 2
+        q_raw = packer.pad_d64_to_d128(gen((1, half, args.seq)))
+        k_raw = packer.pad_d64_to_d128(gen((1, half, args.seq)))
+        v_raw = packer.pad_d64_to_d128(gen((1, half, args.seq)))
+    else:
+        q_raw, k_raw, v_raw = gen((1, packer.D, args.seq)), gen((1, packer.D, args.seq)), gen((1, packer.D, args.seq))
 
     def to_bf16(x):
         u = np.ascontiguousarray(x, np.float32).view(np.uint32)
@@ -181,7 +196,7 @@ def main() -> int:
     if den_partial is not None:
         ok = ok and den_partial['max_rel'] < 1e-4
     summary = dict(status='passed' if ok else 'failed', seq=args.seq, blocks=blocks,
-                   den=den_stats, o=o_stats, dispatch=runs)
+                   d64=args.d64, bins=args.bins, den=den_stats, o=o_stats, dispatch=runs)
     if den_partial is not None:
         summary['den_partial'] = den_partial
     print(json.dumps(summary, indent=2))

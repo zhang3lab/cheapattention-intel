@@ -1,16 +1,20 @@
 # CheapAttention — Intel Xe-HPG release
 
-A native Intel Xe-HPG attention kernel for **bf16, head dimension 128**. One dispatch is a
-block of 64 queries against a sequence of 32-key tiles; the kernel is built for the
+A native Intel Xe-HPG attention kernel for **bf16**. The release ships head dimension
+128 and, separately, a 64-wide mode that is zero-padded into the D128 planes. One dispatch
+is a block of 64 queries against a sequence of 32-key tiles; the kernel is built for the
 production shape of **128 threads / 16 SGs**, with a split-attention ABI that supports
 `whole` and segmented (`first` / `middle` / `last`) dispatches.
 
 **Scope of this release**
 
 - bf16 inputs and bf16 output, `D = 128`.
+- D=64 mode: 64-wide heads zero-padded into the existing D128 planes (bit-compatible
+  with D128 on the same padded planes). A true native D=64 layout and scale is tracked in
+  [`TODO.md`](TODO.md).
 - Xe-HPG device code and binaries (tested on Intel Arc A750).
 - Production split scheme and the 9-argument ABI.
-- No D64 (VAE) variant and no int8 QK experiments.
+- No int8 QK experiments.
 - The 64-thread shape, the shared-panel microbenchmark shape and the research fixtures
   are not part of this release.
 
@@ -23,6 +27,7 @@ nGEN migration changes neither ABI nor codegen output.
 ```text
 release/
 ├── README.md              this file (architecture-neutral contract and usage)
+├── TODO.md                release roadmap (true native D=64 attention)
 ├── build.sh               builds the host launcher, then the selected architecture
 ├── launcher.cpp           OpenCL reference launcher / benchmark harness
 ├── packer.py              [head][d][seq] -> Q/K/V planes and fp64 reference
@@ -35,10 +40,11 @@ release/
 │   └── ngen/              nGEN from oneDNN v3.15-rc (MIT)
 └── xe_hpg/                Xe-HPG-specific generator and device binaries
     ├── README.md
-    ├── gen_prod.cpp       nGEN generator (bf16 D=128 only)
-    ├── build.sh           generator -> xe_hpg/out
+    ├── gen_prod.cpp       nGEN generator (bf16 D=128 and padded D=64)
+    ├── build.sh           generator -> xe_hpg/out and xe_hpg/out_d64
     ├── gen_prod           built generator (x86-64 host tool)
-    └── out/               seven Xe-HPG kernels + SHA256SUMS
+    ├── out/               seven D=128 kernels + SHA256SUMS
+    └── out_d64/           seven padded-D128 D=64 kernels + SHA256SUMS
 ```
 
 The host-side components are architecture-neutral: `launcher.cpp`, `packer.py` and the
@@ -55,7 +61,7 @@ Python 3 with NumPy for the verification tools. nGEN is vendored, so the build n
 network or SYCL toolchain.
 
 ```sh
-./build.sh                 # launcher + xe_hpg/out
+./build.sh                 # launcher + all Xe-HPG kernels
 ./build.sh xe_hpg          # same, explicit architecture
 ./xe_hpg/build.sh          # kernels only
 ```
@@ -66,7 +72,15 @@ which compiles `gen_prod.cpp` against `third_party/ngen` and writes
 if needed. The built `launcher` and `xe_hpg/gen_prod` are included for convenience and
 are rebuilt by these scripts.
 
-The launcher defaults to `--bins xe_hpg/out` when run from the release root.
+The Xe-HPG build emits both sets:
+
+```sh
+./gen_prod out                  # D=128
+./gen_prod out_d64 --d64        # D=64, padded into the D128 planes
+```
+
+The launcher defaults to `--bins xe_hpg/out` when run from the release root. Select the
+D=64 set with `--bins xe_hpg/out_d64`.
 
 ## Kernel ABI
 
@@ -104,6 +118,27 @@ Notes:
   lengths and has no 1024-tile mask.
 
 The generated kernel binary exports one entry point, `joint`.
+
+## D64 mode (padded D128)
+
+The `xe_hpg/out_d64` binaries are emitted by `gen_prod out_d64 --d64`. This is the
+**padded-D128** D64 mode: a 64-wide head is zero-padded into the existing D128 planes.
+The 9-argument ABI, plane formats, SG role map, register/SLM plans and
+`state` / `ml` / `den` strides are unchanged. The kernel only skips the all-zero upper
+half:
+
+- QK runs the first four of the eight k16 blocks (d 0..63);
+- the per-workgroup Q copy moves only the low 8 KiB of the 16 KiB panel;
+- SGs 8..15 (O d-chunks 64..127) skip the PV body and the upper V loads.
+
+The input adapter is `packer.pad_d64_to_d128()`; the launcher is the same. On
+zero-padded planes the D64 output is bit-identical to the D128 output (including the
+zero upper half) — `tools/verify_real.py --d64` checks both the fp64 reference and this
+bitwise equivalence.
+
+This mode keeps the D128 score scale `log2(e)/sqrt(128)`. It is therefore numerically
+the zero-padded D128 attention, **not** a true 64-dimensional attention with
+`1/sqrt(64)` scaling; a native D64 layout/scale is tracked in [`TODO.md`](TODO.md).
 
 ## Input layout
 
@@ -154,11 +189,16 @@ has not landed yet. The kernels do not synchronise across dispatches.
 Run from the release root after `./build.sh`:
 
 ```sh
-python3 tools/verify_real.py --mode int        # fp64 reference, spiky inputs
-python3 tools/verify_real.py --mode normal     # fp64 reference, N(0,1)
-python3 tools/den_check.py --seq 2048          # den export / combine(1) gate
+python3 tools/verify_real.py --mode int        # D=128, fp64 reference, spiky inputs
+python3 tools/verify_real.py --mode normal     # D=128, fp64 reference, N(0,1)
+python3 tools/den_check.py --seq 2048          # D=128 den export / combine(1) gate
 python3 tools/whole_split_check.py --seq 61056 --segments 4   # n = 477, not 2^k
 python3 tools/whole_split_check.py --seq 65536 --segments 4 --heads 56
+
+python3 tools/verify_real.py --d64 --mode int      # D=64 padded D128, + D128 equivalence
+python3 tools/verify_real.py --d64 --mode normal
+python3 tools/den_check.py --d64 --seq 2048
+python3 tools/whole_split_check.py --d64 --seq 61056 --segments 4
 ```
 
 Measured on Intel Arc A750 with the binaries in `xe_hpg/out`:
@@ -172,6 +212,15 @@ Measured on Intel Arc A750 with the binaries in `xe_hpg/out`:
 | `whole_split_check.py --seq 65536 --segments 4 --heads 56` | 0 of 469,762,048 values differ |
 | production shape (512 WG × 1024 tiles, 4 × 256-tile segments) | 8.45 ms / head, 65.0 TF/s, 118.4 ms / layer (14 heads) |
 
+D64 (padded-D128 mode, `xe_hpg/out_d64`):
+
+| gate | result |
+|---|---|
+| `verify_real.py --d64 --mode int` | 0 values outside the band; D64 vs D128 bitwise equal on all 4,194,304 values |
+| `verify_real.py --d64 --mode normal` | 0 values outside the band; max abs 7.85e-5; D64 vs D128 bitwise equal |
+| `den_check.py --d64 --seq 2048` | passed; `den` max rel 4.9e-7; `state/max(1,den)` vs `whole` max 0 ULP |
+| `whole_split_check.py --d64 --seq 61056 --segments 4` | 0 of 7,815,168 values differ |
+
 The `whole` and segmented paths are bit-identical when the segments are serialised as
 above; that is the intended checkpoint-chain invariant.
 
@@ -184,9 +233,11 @@ above; that is the intended checkpoint-chain invariant.
 | `tools/verify_real.py` | end-to-end acceptance against the fp64 reference |
 | `tools/den_check.py` | `den` ABI check and `state/den == whole` gate |
 | `tools/whole_split_check.py` | `whole` vs segmented bitwise gate |
-| `xe_hpg/gen_prod.cpp` | Xe-HPG bf16 D=128 generator |
-| `xe_hpg/out/` | seven production kernels and `SHA256SUMS` |
-| `xe_hpg/README.md` | Xe-HPG generator, binary set and measured notes |
+| `xe_hpg/gen_prod.cpp` | Xe-HPG bf16 generator (D=128 and padded D=64) |
+| `xe_hpg/out/` | seven D=128 production kernels and `SHA256SUMS` |
+| `xe_hpg/out_d64/` | seven padded-D128 D=64 kernels and `SHA256SUMS` |
+| `TODO.md` | roadmap: true native D=64 attention |
+| `xe_hpg/README.md` | Xe-HPG generator, binary sets and measured notes |
 
 ## Third-party
 
