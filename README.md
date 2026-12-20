@@ -1,5 +1,7 @@
 # CheapAttention — Intel Xe-HPG release
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 A native Intel Xe-HPG attention kernel for **bf16**. The release ships head dimension
 128 and, separately, a 64-wide mode that is zero-padded into the D128 planes. One dispatch
 is a block of 64 queries against a sequence of 32-key tiles; the kernel is built for the
