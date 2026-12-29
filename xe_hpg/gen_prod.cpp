@@ -80,6 +80,11 @@ class Fused : public ELFCodeGenerator<HW::XeHPG> {
     // skip the all-zero upper half while keeping the D128 ABI, plane formats, SG role map,
     // register/SLM plans and state/ml/den strides. This is not a native D64 layout.
     bool d64=false;
+    // GQA mode: the 64-row block is 8 query tokens x 8 head slots (row = head*8 + token).
+    // One SG pair owns one head slot; lane = token. `phasecode` carries valid_len and
+    // each workgroup processes key tiles [0, groupID/4] with the last tile causally
+    // masked. This is the only mode that masks scores; production H3 is unchanged.
+    bool gqa=false;
     int kSteps() const { return d64 ? 4 : 8; }
     bool usesLowWindow() const { return qmode==QMode::copy8 || qmode==QMode::copy16; }
     bool earlyAddress() const {
@@ -105,6 +110,13 @@ class Fused : public ELFCodeGenerator<HW::XeHPG> {
         // of tiles >= 1024 - is gone. The argument slot stays in the ABI so existing
         // callers keep working unchanged.
         and_(1,r7.ud(0),r7.ud(0),0xffffu);
+        if(gqa) {
+            // `iters` is unused in GQA. The tile count is derived from the token block:
+            // tiles [0, wg/4], with tile wg/4 the causal diagonal tile.
+            mov(1,r7.ud(6),getArgument("phasecode")); // valid_len
+            shr(1,r7.ud(0),r7.ud(2),2);
+            add(1,r7.ud(0),r7.ud(0),1u);
+        }
         shr(1,r5.ud(0),r14.ud(0),3);
         and_(1,r5.ud(3),r5.ud(0),3u);  // PV column
         and_(1,r5.ud(4),r5.ud(0),7u);  // QK column
@@ -289,6 +301,30 @@ class Fused : public ELFCodeGenerator<HW::XeHPG> {
         loadPrefix(r7.ud(4));
         mark(skip);
     }
+    // GQA causal mask for the diagonal (last) key tile. The 64-row block is
+    // row = head*8 + token, so the SIMD8 lane is the token offset and each of the 16
+    // S GRFs is one key of this SG's 16-key half. A key is visible when
+    //   key < valid_len  and  key <= token
+    // i.e. key <= min(token, valid_len-1). The first k tiles are entirely below the
+    // token block and are never masked; only the last tile needs this pass.
+    void gqaMask() {
+        // r1 = min(block_token + lane, valid_len-1), per lane
+        and_(8,r1.ud(),GRF(120).ud(),7u);
+        shl(1,r2.ud(0),r7.ud(2),3);                 // wg*8
+        add(8,r1.ud(),r1.ud(),r2.ud(0));            // token
+        add(1,r3.ud(0),r7.ud(6),-1);                // valid_len-1
+        min_(8,r1.ud(),r1.ud(),r3.ud(0));
+        // r2 = tile*32 + (sg>>3)*16 = first key of this SG's half
+        shr(1,r2.ud(0),r5.ud(0),3);
+        shl(1,r2.ud(0),r2.ud(0),4);
+        shl(1,r3.ud(0),r7.ud(3),5);
+        add(1,r2.ud(0),r2.ud(0),r3.ud(0));
+        for(int reg=0;reg<16;reg++) {
+            if(reg) add(1,r2.ud(0),r2.ud(0),1u);
+            cmp(8|gt|f0[0],null.ud(),r2.ud(0),r1.ud());
+            mov(8|f0[0],GRF(80+reg).f(),-1e30f);
+        }
+    }
     void qk(bool steady=false) {
         if(qkInit!=QKInit::null0) {
             const int width=qkInit==QKInit::zero16 ? 16 : 8;
@@ -339,6 +375,15 @@ class Fused : public ELFCodeGenerator<HW::XeHPG> {
             jmpi(1|f0[0],skipV1);
             readV(2); readV(3);
             mark(skipV1);
+        }
+        if(gqa) {
+            // The diagonal tile is the last tile of this workgroup's range.
+            Label skipMask;
+            add(1,r2.ud(0),r7.ud(0),-1u);
+            cmp(1|ne|f1[0],null.ud(),r7.ud(3),r2.ud(0));
+            jmpi(1|f1[0],skipMask);
+            gqaMask();
+            mark(skipMask);
         }
     }
     static constexpr float scoreScale=0.12751743f;
@@ -850,7 +895,7 @@ public:
         add(8,r2.ud(),r2.ud(),32u);store(8,word,surface("out"),r2,r105);
         epilogue();
     }
-    Fused(Probe p,VMode mode,QMode q,int depth,Segment part,int width,NextK schedule,int ahead,const Alu& opts,const Handoff& hand, PIssue issue,FirstP first,ThirdP third,OScale scale,RoundP modeP,QKInit initMode,bool sum16,MaxTree tree,ScorePlace place,PVGrouping pvGrouping,PanelTiming timing,SecondScale second,LowPack low,HighPack high,Addr km,Addr vm,CacheSettingsLSC cache,CacheSettingsLSC kHint,CacheSettingsLSC vHint,bool dh64=false):ELFCodeGenerator(Product{genericProductFamily(HW::XeHPG),0,PlatformType::Unknown}),rounding(modeP),kAddr(km),vAddr(vm),kCache(kHint),vCache(vHint),checkpointCache(cache),lowPack(low),highPack(high),secondScale(second),panelTiming(timing),grouping(pvGrouping),maxTree(tree),scorePlace(place),qkInit(initMode),packedSum(sum16),alu(opts),os(scale),handoff(hand),pIssue(issue),firstP(first),thirdP(third),probe(p),vmode(mode),qmode(q),kDepth(depth),segment(part),stateWidth(width),nextK(schedule),prefix(ahead),d64(dh64) {
+    Fused(Probe p,VMode mode,QMode q,int depth,Segment part,int width,NextK schedule,int ahead,const Alu& opts,const Handoff& hand, PIssue issue,FirstP first,ThirdP third,OScale scale,RoundP modeP,QKInit initMode,bool sum16,MaxTree tree,ScorePlace place,PVGrouping pvGrouping,PanelTiming timing,SecondScale second,LowPack low,HighPack high,Addr km,Addr vm,CacheSettingsLSC cache,CacheSettingsLSC kHint,CacheSettingsLSC vHint,bool dh64=false,bool gqa_=false):ELFCodeGenerator(Product{genericProductFamily(HW::XeHPG),0,PlatformType::Unknown}),rounding(modeP),kAddr(km),vAddr(vm),kCache(kHint),vCache(vHint),checkpointCache(cache),lowPack(low),highPack(high),secondScale(second),panelTiming(timing),grouping(pvGrouping),maxTree(tree),scorePlace(place),qkInit(initMode),packedSum(sum16),alu(opts),os(scale),handoff(hand),pIssue(issue),firstP(first),thirdP(third),probe(p),vmode(mode),qmode(q),kDepth(depth),segment(part),stateWidth(width),nextK(schedule),prefix(ahead),d64(dh64),gqa(gqa_) {
         if((km!=Addr::legacy || vm!=Addr::legacy) &&
                 (mode!=VMode::striped || schedule!=NextK::beforePV || ahead!=3 || vm==Addr::carry))
             throw std::runtime_error("KV address variants require the striped V and three-load K prefix");
@@ -925,46 +970,60 @@ public:
 int main(int argc,char** argv) {
     fs::path out="out";
     bool d64=false;
+    bool gqa=false;
     bool haveOut=false;
     for(int i=1;i<argc;i++) {
         std::string a=argv[i];
         if(a=="--d64") d64=true;
+        else if(a=="--gqa") gqa=true;
         else if(a=="--help" || a=="-h") {
-            std::fprintf(stderr,"usage: %s [out-dir] [--d64]\n",argv[0]);
+            std::fprintf(stderr,"usage: %s [out-dir] [--d64|--gqa]\n",argv[0]);
             return 0;
         }
         else if(!haveOut) { out=a; haveOut=true; }
         else {
-            std::fprintf(stderr,"usage: %s [out-dir] [--d64]\n",argv[0]);
+            std::fprintf(stderr,"usage: %s [out-dir] [--d64|--gqa]\n",argv[0]);
             return 1;
         }
     }
+    if (gqa && d64) {
+        std::fprintf(stderr, "--gqa and --d64 are separate configurations\n");
+        return 1;
+    }
     fs::create_directories(out);
     // The release emits one production configuration per head dimension: bf16 D=128 by
-    // default, or the padded-D128 D=64 mode with --d64. Both use fused K/V addressing,
-    // the wide per-workgroup Q copy and the L1/L3-uncached segment variants.
+    // default, or the padded-D128 D=64 mode with --d64. `--gqa` emits the 8-token x
+    // 8-head-slot GQA causal kernel instead (one group plane per local KV group).
     const Addr km=Addr::fused,vm=Addr::fused;
     const Alu wide={"all16",16,16,Prob::both16};
     const Handoff hand={"g8rw",4,4,4,false};
     struct Role { const char *name; Segment segment; int width; };
     const Role roles[]={{"whole",Segment::whole,1},{"first",Segment::first,8},
                         {"middle",Segment::middle,8},{"last",Segment::last,8}};
-    auto emit=[&](const std::string& name,const Role& role,CacheSettingsLSC cache) {
+    auto emit=[&](const std::string& name,const Role& role,CacheSettingsLSC cache,bool gqaMode) {
         Fused gen(Probe::sharedSlots,VMode::striped,QMode::q8,8,role.segment,role.width,
                   NextK::beforePV,3,wide,hand,PIssue::beforeK,FirstP::peer,ThirdP::normal,
                   OScale{AlphaLoad::postP,OOrder::justInTime,false},RoundP::bfdirect,
                   QKInit::null0,false,MaxTree::fold16,ScorePlace::signal,PVGrouping::quad,
                   PanelTiming::spread,SecondScale{4},LowPack::original,HighPack::tail,
-                  km,vm,cache,CacheSettingsLSC::Default,CacheSettingsLSC::Default,d64);
+                  km,vm,cache,CacheSettingsLSC::Default,CacheSettingsLSC::Default,d64,gqaMode);
         auto bytes=gen.getBinary();
         std::ofstream f(out/(name+".bin"),std::ios::binary);
         f.exceptions(std::ios::badbit|std::ios::failbit);
         f.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
     };
+    if(gqa) {
+        // One dispatch per local KV group: grid = ceil(valid_len/8) workgroups. Each
+        // workgroup owns 8 query tokens x up to 8 Q-head slots and spends its last key
+        // tile on the causally masked diagonal. The 9-argument ABI is kept; `phasecode`
+        // carries valid_len and `iters` is ignored.
+        emit("gqa_whole_def",roles[0],CacheSettingsLSC::Default,true);
+        return 0;
+    }
     for(const auto& role:roles) {
-        emit(std::string("prod_")+role.name+"_def",role,CacheSettingsLSC::Default);
+        emit(std::string("prod_")+role.name+"_def",role,CacheSettingsLSC::Default,false);
         if(role.segment!=Segment::whole)
-            emit(std::string("prod_")+role.name+"_uc",role,CacheSettingsLSC::L1UC_L3UC);
+            emit(std::string("prod_")+role.name+"_uc",role,CacheSettingsLSC::L1UC_L3UC,false);
     }
     return 0;
 }

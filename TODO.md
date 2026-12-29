@@ -69,3 +69,24 @@ Implement a native `head_dim = 64` Xe-HPG kernel (below `xe_hpg/`) that:
 - The historical design audit is outside this release tree; its main conclusions are
   captured above. The native layout affects generator, packer, launcher and checkpoint
   decoding together, so land them as one ABI change.
+
+
+## [ ] GQA v1 follow-ups (Qwen3-VL text, 2026-12-25)
+
+The v1 GQA attention core is implemented in this tree (see [`GQA.md`](GQA.md));
+the remaining work is runtime integration and hardening:
+
+- [ ] Add a split-K/checkpoint path if a work point needs it (v1 is one
+      `gqa_whole_def` dispatch per local KV group; the H3 split ABI is untouched).
+- [ ] Implement the optional `strict_hf` mode (round QK scores to BF16 before
+      softmax) and record its tolerance against the default FP32-score path.
+- [ ] Move the head-major packing kernels from load-time OpenCL source (`test/gqa_pack.cl`)
+      to AOT binaries and add the Level Zero/USM integration in `cheapfusers/rt`
+      (the `GqaGroupDesc`/`GqaCardMap` contract and the kernel ABI are portable).
+- [ ] Hardware-validate P=5/6/7/8 across real cards; current operator tests run the
+      per-group paths on one A750. P=2/4 are the only multi-card-ready mappings on
+      the current four-card machine.
+- [ ] Extend the 24k-token check from sampled rows (current) to a full-row
+      reference; 4113 is currently the largest full comparison.
+- [ ] Confirm the runtime's `S_pad % (P*64)` and per-card `Gc` checks match the
+      host map builder and A2A replication rules.

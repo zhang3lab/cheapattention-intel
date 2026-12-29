@@ -30,13 +30,22 @@ nGEN migration changes neither ABI nor codegen output.
 release/
 ├── README.md              this file (architecture-neutral contract and usage)
 ├── TODO.md                release roadmap (true native D=64 attention)
-├── build.sh               builds the host launcher, then the selected architecture
+├── build.sh               builds host launchers/test tools, then the architecture
 ├── launcher.cpp           OpenCL reference launcher / benchmark harness
 ├── packer.py              [head][d][seq] -> Q/K/V planes and fp64 reference
+├── GQA.md                 GQA attention core (Qwen3-VL text, v1)
 ├── tools/
 │   ├── verify_real.py     end-to-end bf16 O vs fp64 reference
 │   ├── den_check.py       split-attention `den` ABI check
 │   └── whole_split_check.py  `whole` vs segmented bitwise gate
+├── test/
+│   ├── gqa_attn.h/.cpp    GQA card map + synchronous OpenCL operator
+│   ├── gqa_pack.cl        head-major Q/K/V/O <-> kernel planes (GQA)
+│   ├── gqa_ref.py         GQA references and layout packers
+│   ├── gqa_launcher.cpp   packed-plane GQA kernel bring-up/timing
+│   ├── gqa_operator_test.cpp  map/operator test driver
+│   ├── verify_gqa.py      GQA map/operator/causality/fail-fast checks
+│   └── bench_gqa.py       GQA kernel-only timing
 ├── third_party/
 │   ├── README.md          nGEN provenance
 │   └── ngen/              nGEN from oneDNN v3.15-rc (MIT)
@@ -186,6 +195,28 @@ driven from a Level Zero command list, add a barrier between segments (and betwe
 that reuse a `state` / `ml` slot) — a later segment may otherwise read a checkpoint that
 has not landed yet. The kernels do not synchronise across dispatches.
 
+## GQA attention (Qwen3-VL text, v1)
+
+The release also implements the GQA attention core defined in
+`cheapfusers/rt/SPEC_gqa_attention.md`: 64 Q heads / 8 KV groups, head_dim 128,
+causal, BF16 in/out, FP32 softmax, one dispatch per local KV group, and
+`GqaCardMap` P=2..8 head/group assignment. The device kernel is
+`xe_hpg/out_gqa/gqa_whole_def.bin`; it keeps the H3 9-argument ABI but uses
+`phasecode` as `valid_len` and ignores `iters` (the workgroup's tile count is
+derived from `groupID`). The 64 query rows are 8 tokens x 8 Q-head slots, so a
+K/V tile is loaded once and reused by up to eight Q heads. See
+[`GQA.md`](GQA.md) for the ABI, map, host API, packing, verification results and
+measured performance. The Level Zero runtime wrapper for this kernel lives in
+`cheapfusers/rt` (`src/gqa_attn.*`, `kernels/gqa_pack.cl`, `test/gqa_attn_test.cpp`;
+see `rt/GQA_ATTN.md`).
+
+```sh
+./test/gqa_operator_test --map-test
+python3 test/verify_gqa.py
+python3 test/verify_gqa.py --large     # Ref2VA 4113-token work point
+python3 test/bench_gqa.py --valid-len 24000
+```
+
 ## Verification
 
 Run from the release root after `./build.sh`:
@@ -235,7 +266,13 @@ above; that is the intended checkpoint-chain invariant.
 | `tools/verify_real.py` | end-to-end acceptance against the fp64 reference |
 | `tools/den_check.py` | `den` ABI check and `state/den == whole` gate |
 | `tools/whole_split_check.py` | `whole` vs segmented bitwise gate |
-| `xe_hpg/gen_prod.cpp` | Xe-HPG bf16 generator (D=128 and padded D=64) |
+| `GQA.md` | GQA operator contract, ABI, map, verification and measurements |
+| `test/gqa_attn.h/.cpp` | `GqaCardMap`/`GqaGroupDesc` + synchronous OpenCL operator |
+| `test/gqa_pack.cl` | head-major Q/K/V/O packing kernels (compiled at load in v1) |
+| `test/gqa_ref.py` | GQA reference math and layout packers |
+| `test/verify_gqa.py` | GQA map/operator/causality/fail-fast acceptance |
+| `test/bench_gqa.py` | GQA kernel-only timing |
+| `xe_hpg/gen_prod.cpp` | Xe-HPG bf16 generator (D=128, padded D=64 and GQA) |
 | `xe_hpg/out/` | seven D=128 production kernels and `SHA256SUMS` |
 | `xe_hpg/out_d64/` | seven padded-D128 D=64 kernels and `SHA256SUMS` |
 | `TODO.md` | roadmap: true native D=64 attention |
